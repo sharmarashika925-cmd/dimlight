@@ -1,0 +1,1197 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+type GameStatus = 'idle' | 'playing' | 'gameover';
+type PromptMode = 'MATCH' | 'COMPLEMENT';
+
+interface HSLColor {
+  h: number;
+  s: number;
+  l: number;
+}
+
+interface RoundData {
+  target: HSLColor;
+  mode: PromptMode;
+  options: HSLColor[];
+  correctIndex: number;
+  durationMs: number;
+}
+
+interface SavedStats {
+  highScore: number;
+  bestStreak: number;
+}
+
+interface FeedbackState {
+  type: 'hit' | 'miss' | 'timeout';
+  points?: number;
+  selectedIndex?: number;
+  correctIndex: number;
+}
+
+const STORAGE_KEY = 'chroma_reflex_highscores_v1';
+const INITIAL_LIVES = 3;
+const PENTATONIC_RATIOS = [1, 9 / 8, 5 / 4, 3 / 2, 5 / 3, 2, 9 / 4, 5 / 2];
+
+function hslToCss(c: HSLColor): string {
+  return `hsl(${c.h}, ${c.s}%, ${c.l}%)`;
+}
+
+function hslToGlow(c: HSLColor, alpha = 0.45): string {
+  return `hsla(${c.h}, ${c.s}%, ${c.l}%, ${alpha})`;
+}
+
+function angularDistance(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+function getMultiplier(streak: number): number {
+  if (streak >= 15) return 5;
+  if (streak >= 10) return 4;
+  if (streak >= 6) return 3;
+  if (streak >= 3) return 2;
+  return 1;
+}
+
+function loadStats(): SavedStats {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { highScore: 0, bestStreak: 0 };
+    const parsed = JSON.parse(raw) as Partial<SavedStats>;
+    return {
+      highScore: typeof parsed.highScore === 'number' ? parsed.highScore : 0,
+      bestStreak: typeof parsed.bestStreak === 'number' ? parsed.bestStreak : 0,
+    };
+  } catch {
+    return { highScore: 0, bestStreak: 0 };
+  }
+}
+
+function saveStats(stats: SavedStats): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stats));
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
+function generateRound(roundNumber: number, streak: number): RoundData {
+  const h = Math.floor(Math.random() * 360);
+  const s = 84 + Math.floor(Math.random() * 13);
+  const l = 52 + Math.floor(Math.random() * 10);
+
+  const target: HSLColor = { h, s, l };
+  const mode: PromptMode =
+    roundNumber === 1 ? 'MATCH' : Math.random() < 0.5 ? 'MATCH' : 'COMPLEMENT';
+
+  const correctHue = mode === 'MATCH' ? h : (h + 180) % 360;
+  const correctColor: HSLColor = { h: correctHue, s, l };
+
+  const minSep = Math.max(28, 56 - streak * 2);
+  const usedHues: number[] = [correctHue];
+  const distractors: HSLColor[] = [];
+
+  if (mode === 'COMPLEMENT' && Math.random() < 0.65) {
+    usedHues.push(h);
+    distractors.push({ h, s, l });
+  }
+
+  let attempts = 0;
+  while (distractors.length < 3 && attempts < 120) {
+    attempts += 1;
+    const candidateHue = Math.floor(Math.random() * 360);
+    const farEnough = usedHues.every(
+      (existing) => angularDistance(existing, candidateHue) >= minSep
+    );
+    if (farEnough) {
+      usedHues.push(candidateHue);
+      const candS = Math.min(98, Math.max(80, s + Math.floor(Math.random() * 9) - 4));
+      const candL = Math.min(64, Math.max(48, l + Math.floor(Math.random() * 9) - 4));
+      distractors.push({ h: candidateHue, s: candS, l: candL });
+    }
+  }
+
+  while (distractors.length < 3) {
+    const fallbackHue = (correctHue + (distractors.length + 1) * 90) % 360;
+    distractors.push({ h: fallbackHue, s, l });
+  }
+
+  const options: HSLColor[] = [correctColor, ...distractors];
+  for (let i = options.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [options[i], options[j]] = [options[j], options[i]];
+  }
+
+  const correctIndex = options.findIndex(
+    (c) => c.h === correctColor.h && c.s === correctColor.s && c.l === correctColor.l
+  );
+
+  const baseMs = mode === 'COMPLEMENT' ? 4400 : 3900;
+  const durationMs = Math.max(1750, baseMs - (roundNumber - 1) * 115);
+
+  return {
+    target,
+    mode,
+    options,
+    correctIndex,
+    durationMs,
+  };
+}
+
+export default function App() {
+  const [status, setStatus] = useState<GameStatus>('idle');
+  const [round, setRound] = useState<RoundData>(() => generateRound(1, 0));
+  const [roundNumber, setRoundNumber] = useState(1);
+  const [score, setScore] = useState(0);
+  const [streak, setStreak] = useState(0);
+  const [runBestStreak, setRunBestStreak] = useState(0);
+  const [lives, setLives] = useState(INITIAL_LIVES);
+  const [stats, setStats] = useState<SavedStats>(() => loadStats());
+  const [isNewRecord, setIsNewRecord] = useState(false);
+  const [muted, setMuted] = useState(false);
+
+  const [timeRatio, setTimeRatio] = useState(1);
+  const [shaking, setShaking] = useState(false);
+  const [feedback, setFeedback] = useState<FeedbackState | null>(null);
+  const [pressedPad, setPressedPad] = useState<number | null>(null);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const roundStartRef = useRef<number>(0);
+  const inputLockedRef = useRef<boolean>(false);
+  const initialHighScoreRef = useRef<number>(stats.highScore);
+  const timeoutTimerRef = useRef<number | null>(null);
+  const shakeTimerRef = useRef<number | null>(null);
+  const handleMissRef = useRef<(type: 'miss' | 'timeout', selectedIndex?: number) => void>(() => {});
+
+  const getAudioContext = useCallback((): AudioContext | null => {
+    if (muted) return null;
+    if (typeof window === 'undefined') return null;
+    if (!audioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  }, [muted]);
+
+  const playChime = useCallback(
+    (currentStreak: number) => {
+      const ctx = getAudioContext();
+      if (!ctx) return;
+
+      const now = ctx.currentTime;
+      const ratio = PENTATONIC_RATIOS[Math.min(currentStreak, PENTATONIC_RATIOS.length - 1)];
+      const baseFreq = 392 * ratio;
+
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const gain = ctx.createGain();
+
+      osc1.type = 'sine';
+      osc2.type = 'triangle';
+      osc1.frequency.setValueAtTime(baseFreq, now);
+      osc2.frequency.setValueAtTime(baseFreq * 1.5, now);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.18, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+
+      osc1.connect(gain);
+      osc2.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc1.start(now);
+      osc2.start(now);
+      osc1.stop(now + 0.3);
+      osc2.stop(now + 0.3);
+    },
+    [getAudioContext]
+  );
+
+  const playMissSound = useCallback(() => {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(195, now);
+    osc.frequency.exponentialRampToValueAtTime(92, now + 0.22);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.16, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }, [getAudioContext]);
+
+  const playGameOverSound = useCallback(
+    (achievedRecord: boolean) => {
+      const ctx = getAudioContext();
+      if (!ctx) return;
+
+      const now = ctx.currentTime;
+      const notes = achievedRecord ? [523.25, 659.25, 783.99, 1046.5] : [329.63, 277.18, 220];
+
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const start = now + idx * 0.095;
+
+        osc.type = achievedRecord ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.14, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.28);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc.start(start);
+        osc.stop(start + 0.3);
+      });
+    },
+    [getAudioContext]
+  );
+
+  const triggerShake = useCallback(() => {
+    setShaking(false);
+    if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
+    window.requestAnimationFrame(() => {
+      setShaking(true);
+      shakeTimerRef.current = window.setTimeout(() => setShaking(false), 420);
+    });
+  }, []);
+
+  const stopTimer = useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }, []);
+
+  const persistIfHigher = useCallback((finalScore: number, finalBestStreak: number) => {
+    setStats((prev) => {
+      const next: SavedStats = {
+        highScore: Math.max(prev.highScore, finalScore),
+        bestStreak: Math.max(prev.bestStreak, finalBestStreak),
+      };
+      if (next.highScore !== prev.highScore || next.bestStreak !== prev.bestStreak) {
+        saveStats(next);
+      }
+      return next;
+    });
+  }, []);
+
+  const startNextRound = useCallback((nextRoundNum: number, nextStreak: number) => {
+    const nextRound = generateRound(nextRoundNum, nextStreak);
+    setRoundNumber(nextRoundNum);
+    setRound(nextRound);
+    setFeedback(null);
+    setTimeRatio(1);
+    inputLockedRef.current = false;
+    roundStartRef.current = performance.now();
+  }, []);
+
+  const startGame = useCallback(() => {
+    stopTimer();
+    if (timeoutTimerRef.current) window.clearTimeout(timeoutTimerRef.current);
+
+    initialHighScoreRef.current = stats.highScore;
+    const firstRound = generateRound(1, 0);
+    setScore(0);
+    setStreak(0);
+    setRunBestStreak(0);
+    setLives(INITIAL_LIVES);
+    setRoundNumber(1);
+    setRound(firstRound);
+    setFeedback(null);
+    setIsNewRecord(false);
+    setTimeRatio(1);
+    inputLockedRef.current = false;
+    roundStartRef.current = performance.now();
+    setStatus('playing');
+    void getAudioContext();
+  }, [getAudioContext, stats.highScore, stopTimer]);
+
+  const handleMiss = useCallback(
+    (type: 'miss' | 'timeout', selectedIndex?: number) => {
+      if (inputLockedRef.current) return;
+      inputLockedRef.current = true;
+      stopTimer();
+
+      playMissSound();
+      triggerShake();
+      setFeedback({ type, selectedIndex, correctIndex: round.correctIndex });
+      setStreak(0);
+
+      const nextLives = lives - 1;
+      setLives(nextLives);
+
+      if (nextLives <= 0) {
+        const beatHigh = score > initialHighScoreRef.current && score > 0;
+        setIsNewRecord(beatHigh);
+        persistIfHigher(score, runBestStreak);
+        timeoutTimerRef.current = window.setTimeout(() => {
+          setStatus('gameover');
+          playGameOverSound(beatHigh);
+        }, 560);
+      } else {
+        timeoutTimerRef.current = window.setTimeout(() => {
+          startNextRound(roundNumber + 1, 0);
+        }, 620);
+      }
+    },
+    [
+      lives,
+      persistIfHigher,
+      playGameOverSound,
+      playMissSound,
+      round.correctIndex,
+      roundNumber,
+      runBestStreak,
+      score,
+      startNextRound,
+      stopTimer,
+      triggerShake,
+    ]
+  );
+
+  // Keep latest handleMiss in a ref so toggling mute doesn't restart the timer effect
+  useEffect(() => {
+    handleMissRef.current = handleMiss;
+  }, [handleMiss]);
+
+  const handleSelectPad = useCallback(
+    (index: number) => {
+      if (status !== 'playing' || inputLockedRef.current) return;
+
+      setPressedPad(index);
+      window.setTimeout(() => setPressedPad(null), 130);
+
+      if (index === round.correctIndex) {
+        inputLockedRef.current = true;
+        stopTimer();
+
+        const nextStreak = streak + 1;
+        const multiplier = getMultiplier(nextStreak);
+        const speedBonus = Math.round(timeRatio * 50);
+        const earned = (100 + speedBonus) * multiplier;
+        const nextScore = score + earned;
+        const nextRunBest = Math.max(runBestStreak, nextStreak);
+
+        playChime(nextStreak - 1);
+        setStreak(nextStreak);
+        setRunBestStreak(nextRunBest);
+        setScore(nextScore);
+        setFeedback({
+          type: 'hit',
+          points: earned,
+          selectedIndex: index,
+          correctIndex: round.correctIndex,
+        });
+
+        if (nextScore > stats.highScore || nextRunBest > stats.bestStreak) {
+          persistIfHigher(nextScore, nextRunBest);
+        }
+
+        timeoutTimerRef.current = window.setTimeout(() => {
+          startNextRound(roundNumber + 1, nextStreak);
+        }, 320);
+      } else {
+        handleMiss('miss', index);
+      }
+    },
+    [
+      handleMiss,
+      persistIfHigher,
+      playChime,
+      round.correctIndex,
+      roundNumber,
+      runBestStreak,
+      score,
+      startNextRound,
+      stats.bestStreak,
+      stats.highScore,
+      status,
+      stopTimer,
+      streak,
+      timeRatio,
+    ]
+  );
+
+  // Smooth 60fps SVG countdown ring loop (only restarts on new round / game start)
+  useEffect(() => {
+    if (status !== 'playing' || inputLockedRef.current) return;
+
+    roundStartRef.current = performance.now();
+    const duration = round.durationMs;
+
+    const tick = (now: number) => {
+      const elapsed = now - roundStartRef.current;
+      const remaining = Math.max(0, 1 - elapsed / duration);
+      setTimeRatio(remaining);
+
+      if (remaining <= 0) {
+        handleMissRef.current('timeout');
+        return;
+      }
+      rafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafRef.current = window.requestAnimationFrame(tick);
+    return () => stopTimer();
+  }, [status, round, stopTimer]);
+
+  // Keyboard controls: 1-4 for pads, Enter/Space to start/restart, M to mute
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+
+      if (e.key === 'm' || e.key === 'M') {
+        setMuted((prev) => !prev);
+        return;
+      }
+
+      if (status === 'playing') {
+        if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
+          e.preventDefault();
+          handleSelectPad(Number(e.key) - 1);
+        }
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        startGame();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [status, handleSelectPad, startGame]);
+
+  useEffect(() => {
+    return () => {
+      stopTimer();
+      if (timeoutTimerRef.current) window.clearTimeout(timeoutTimerRef.current);
+      if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close();
+      }
+    };
+  }, [stopTimer]);
+
+  const multiplier = getMultiplier(streak);
+  const ringRadius = 74;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringOffset = ringCircumference * (1 - timeRatio);
+  const ringColor =
+    timeRatio > 0.5 ? '#22d3ee' : timeRatio > 0.25 ? '#fbbf24' : '#fb7185';
+
+  return (
+    <div className={`app-shell ${shaking ? 'is-shaking' : ''}`}>
+      <style>{`
+        :root {
+          color-scheme: dark;
+          --bg-canvas: #0d0f14;
+          --surface: #151922;
+          --surface-border: rgba(255, 255, 255, 0.08);
+          --text-primary: #f8fafc;
+          --text-muted: #94a3b8;
+        }
+
+        * {
+          box-sizing: border-box;
+          -webkit-tap-highlight-color: transparent;
+        }
+
+        html, body, #root {
+          margin: 0;
+          padding: 0;
+          width: 100%;
+          min-height: 100dvh;
+          background-color: var(--bg-canvas);
+          color: var(--text-primary);
+          font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        .app-shell {
+          min-height: 100dvh;
+          width: 100%;
+          background:
+            radial-gradient(circle at 50% 18%, rgba(56, 189, 248, 0.06), transparent 55%),
+            var(--bg-canvas);
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: space-between;
+          padding: 16px 16px 24px;
+          overflow-x: hidden;
+        }
+
+        .is-shaking {
+          animation: screenShake 0.4s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+        }
+
+        @keyframes screenShake {
+          0%, 100% { transform: translate3d(0, 0, 0); }
+          15% { transform: translate3d(-10px, -3px, 0); }
+          30% { transform: translate3d(9px, 3px, 0); }
+          45% { transform: translate3d(-8px, 2px, 0); }
+          60% { transform: translate3d(7px, -2px, 0); }
+          75% { transform: translate3d(-4px, 1px, 0); }
+        }
+
+        @keyframes popIn {
+          0% { transform: scale(0.86); opacity: 0; }
+          100% { transform: scale(1); opacity: 1; }
+        }
+
+        @keyframes floatPoints {
+          0% { transform: translate(-50%, 6px) scale(0.9); opacity: 0; }
+          25% { transform: translate(-50%, -6px) scale(1.05); opacity: 1; }
+          100% { transform: translate(-50%, -24px) scale(1); opacity: 0; }
+        }
+
+        .hud {
+          width: 100%;
+          max-width: 560px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          background: rgba(21, 25, 34, 0.85);
+          border: 1px solid var(--surface-border);
+          border-radius: 16px;
+          padding: 10px 14px;
+          backdrop-filter: blur(8px);
+        }
+
+        .hud-group {
+          display: flex;
+          align-items: center;
+          gap: 14px;
+        }
+
+        .stat-block {
+          display: flex;
+          flex-direction: column;
+          line-height: 1.15;
+        }
+
+        .stat-label {
+          font-size: 0.68rem;
+          text-transform: uppercase;
+          letter-spacing: 0.09em;
+          color: var(--text-muted);
+          font-weight: 600;
+        }
+
+        .stat-value {
+          font-size: 1.15rem;
+          font-weight: 800;
+          font-variant-numeric: tabular-nums;
+          letter-spacing: -0.02em;
+        }
+
+        .multiplier-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 4px 10px;
+          border-radius: 999px;
+          font-size: 0.8rem;
+          font-weight: 800;
+          font-variant-numeric: tabular-nums;
+          background: rgba(255, 255, 255, 0.06);
+          border: 1px solid rgba(255, 255, 255, 0.1);
+          color: #e2e8f0;
+          transition: transform 0.18s ease, background 0.2s ease, border-color 0.2s ease;
+        }
+
+        .multiplier-pill.hot {
+          background: rgba(251, 191, 36, 0.16);
+          border-color: rgba(251, 191, 36, 0.55);
+          color: #fde68a;
+          transform: scale(1.06);
+        }
+
+        .lives-row {
+          display: flex;
+          align-items: center;
+          gap: 5px;
+        }
+
+        .life-dot {
+          width: 11px;
+          height: 11px;
+          border-radius: 50%;
+          background: #fb7185;
+          box-shadow: 0 0 10px rgba(251, 113, 133, 0.65);
+          transition: transform 0.2s ease, opacity 0.2s ease, background 0.2s ease;
+        }
+
+        .life-dot.lost {
+          background: rgba(148, 163, 184, 0.22);
+          box-shadow: none;
+          transform: scale(0.75);
+        }
+
+        .icon-btn {
+          appearance: none;
+          border: 1px solid var(--surface-border);
+          background: rgba(255, 255, 255, 0.04);
+          color: var(--text-primary);
+          border-radius: 10px;
+          padding: 6px 10px;
+          font-size: 0.78rem;
+          font-weight: 700;
+          cursor: pointer;
+          transition: background 0.15s ease, border-color 0.15s ease;
+        }
+
+        .icon-btn:hover {
+          background: rgba(255, 255, 255, 0.1);
+          border-color: rgba(255, 255, 255, 0.2);
+        }
+
+        .icon-btn:focus-visible {
+          outline: 2px solid #38bdf8;
+          outline-offset: 2px;
+        }
+
+        .stage {
+          width: 100%;
+          max-width: 560px;
+          flex: 1;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 20px;
+          padding: 16px 0;
+        }
+
+        .prompt-wrap {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 6px;
+          text-align: center;
+        }
+
+        .prompt-badge {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          padding: 7px 18px;
+          border-radius: 999px;
+          font-size: 1rem;
+          font-weight: 900;
+          letter-spacing: 0.14em;
+          text-transform: uppercase;
+          animation: popIn 0.2s ease-out;
+        }
+
+        .prompt-badge.match {
+          background: rgba(34, 211, 238, 0.14);
+          border: 1px solid rgba(34, 211, 238, 0.5);
+          color: #67e8f9;
+        }
+
+        .prompt-badge.complement {
+          background: rgba(217, 70, 239, 0.15);
+          border: 1px solid rgba(232, 121, 249, 0.55);
+          color: #f0abfc;
+        }
+
+        .prompt-hint {
+          font-size: 0.82rem;
+          color: var(--text-muted);
+          margin: 0;
+        }
+
+        .orb-container {
+          position: relative;
+          width: 184px;
+          height: 184px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }
+
+        .countdown-svg {
+          position: absolute;
+          inset: 0;
+          width: 100%;
+          height: 100%;
+          transform: rotate(-90deg);
+        }
+
+        .ring-track {
+          fill: none;
+          stroke: rgba(255, 255, 255, 0.08);
+          stroke-width: 7;
+        }
+
+        .ring-progress {
+          fill: none;
+          stroke-width: 7;
+          stroke-linecap: round;
+          transition: stroke 0.2s ease;
+        }
+
+        .target-orb {
+          width: 124px;
+          height: 124px;
+          border-radius: 50%;
+          border: 3px solid rgba(255, 255, 255, 0.22);
+          transition: background-color 0.18s ease, box-shadow 0.25s ease, transform 0.18s ease;
+          position: relative;
+        }
+
+        .target-orb::after {
+          content: "";
+          position: absolute;
+          top: 14%;
+          left: 18%;
+          width: 34%;
+          height: 22%;
+          border-radius: 50%;
+          background: linear-gradient(180deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0));
+          transform: rotate(-24deg);
+          pointer-events: none;
+        }
+
+        .float-feedback {
+          position: absolute;
+          top: -8px;
+          left: 50%;
+          font-size: 1.05rem;
+          font-weight: 900;
+          letter-spacing: 0.02em;
+          pointer-events: none;
+          white-space: nowrap;
+          animation: floatPoints 0.55s ease-out forwards;
+        }
+
+        .float-feedback.hit {
+          color: #4ade80;
+          text-shadow: 0 2px 12px rgba(74, 222, 128, 0.55);
+        }
+
+        .float-feedback.miss {
+          color: #fb7185;
+          text-shadow: 0 2px 12px rgba(251, 113, 133, 0.55);
+        }
+
+        .pads-grid {
+          width: 100%;
+          max-width: 560px;
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 14px;
+        }
+
+        .color-pad {
+          position: relative;
+          min-height: 104px;
+          border-radius: 20px;
+          border: 2px solid rgba(255, 255, 255, 0.14);
+          cursor: pointer;
+          padding: 12px;
+          display: flex;
+          align-items: flex-end;
+          justify-content: flex-start;
+          transition: transform 0.12s ease, box-shadow 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
+          touch-action: manipulation;
+        }
+
+        .color-pad:hover:not(:disabled) {
+          transform: translateY(-2px);
+          border-color: rgba(255, 255, 255, 0.42);
+        }
+
+        .color-pad:active:not(:disabled),
+        .color-pad.is-pressed {
+          transform: scale(0.96);
+        }
+
+        .color-pad:focus-visible {
+          outline: 3px solid #ffffff;
+          outline-offset: 3px;
+        }
+
+        .color-pad.reveal-correct {
+          border-color: #ffffff;
+          box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.85), 0 10px 28px rgba(0, 0, 0, 0.45);
+          transform: scale(1.02);
+        }
+
+        .color-pad.reveal-wrong {
+          border-color: #fb7185;
+          opacity: 0.45;
+          transform: scale(0.96);
+        }
+
+        .color-pad.dimmed {
+          opacity: 0.35;
+        }
+
+        .keycap {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 30px;
+          height: 30px;
+          border-radius: 9px;
+          background: rgba(13, 15, 20, 0.65);
+          border: 1px solid rgba(255, 255, 255, 0.28);
+          color: #ffffff;
+          font-size: 0.85rem;
+          font-weight: 800;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          backdrop-filter: blur(4px);
+        }
+
+        .overlay-card {
+          width: 100%;
+          max-width: 440px;
+          background: rgba(21, 25, 34, 0.94);
+          border: 1px solid rgba(255, 255, 255, 0.1);
+          border-radius: 24px;
+          padding: 28px 24px;
+          text-align: center;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 16px;
+          box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+          animation: popIn 0.25s ease-out;
+        }
+
+        .title {
+          margin: 0;
+          font-size: 1.85rem;
+          font-weight: 900;
+          letter-spacing: -0.03em;
+          background: linear-gradient(90deg, #38bdf8, #e879f9, #fbbf24);
+          -webkit-background-clip: text;
+          background-clip: text;
+          color: transparent;
+        }
+
+        .subtitle {
+          margin: 0;
+          font-size: 0.94rem;
+          line-height: 1.5;
+          color: var(--text-muted);
+        }
+
+        .summary-grid {
+          width: 100%;
+          display: grid;
+          grid-template-columns: repeat(2, 1fr);
+          gap: 10px;
+        }
+
+        .summary-tile {
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid var(--surface-border);
+          border-radius: 14px;
+          padding: 12px 10px;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .record-banner {
+          font-size: 0.8rem;
+          font-weight: 800;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          color: #fde68a;
+          background: rgba(251, 191, 36, 0.16);
+          border: 1px solid rgba(251, 191, 36, 0.45);
+          border-radius: 999px;
+          padding: 5px 14px;
+        }
+
+        .primary-btn {
+          width: 100%;
+          appearance: none;
+          border: none;
+          border-radius: 14px;
+          padding: 14px 20px;
+          font-size: 1rem;
+          font-weight: 800;
+          color: #0d0f14;
+          background: linear-gradient(135deg, #38bdf8, #22d3ee);
+          cursor: pointer;
+          box-shadow: 0 10px 24px rgba(34, 211, 238, 0.3);
+          transition: transform 0.15s ease, filter 0.15s ease;
+        }
+
+        .primary-btn:hover {
+          filter: brightness(1.08);
+          transform: translateY(-1px);
+        }
+
+        .primary-btn:active {
+          transform: scale(0.98);
+        }
+
+        .primary-btn:focus-visible {
+          outline: 3px solid #ffffff;
+          outline-offset: 2px;
+        }
+
+        .footer-hint {
+          font-size: 0.76rem;
+          color: var(--text-muted);
+          text-align: center;
+          margin-top: 8px;
+        }
+
+        @media (max-width: 480px) {
+          .app-shell {
+            padding: 12px 12px 18px;
+          }
+          .hud {
+            padding: 9px 12px;
+          }
+          .stat-value {
+            font-size: 1rem;
+          }
+          .orb-container {
+            width: 164px;
+            height: 164px;
+          }
+          .target-orb {
+            width: 110px;
+            height: 110px;
+          }
+          .color-pad {
+            min-height: 92px;
+            border-radius: 16px;
+          }
+          .pads-grid {
+            gap: 10px;
+          }
+        }
+      `}</style>
+
+      <header className="hud" aria-label="Game status">
+        <div className="hud-group">
+          <div className="stat-block">
+            <span className="stat-label">Score</span>
+            <span className="stat-value">{score.toLocaleString()}</span>
+          </div>
+          <div className="stat-block">
+            <span className="stat-label">Best</span>
+            <span className="stat-value">{stats.highScore.toLocaleString()}</span>
+          </div>
+        </div>
+
+        <div className="hud-group">
+          <span
+            className={`multiplier-pill ${multiplier > 1 ? 'hot' : ''}`}
+            title={`Current streak: ${streak}`}
+          >
+            {multiplier}x · {streak}
+          </span>
+
+          <div className="lives-row" aria-label={`${lives} lives remaining`}>
+            {Array.from({ length: INITIAL_LIVES }).map((_, idx) => (
+              <span
+                key={idx}
+                className={`life-dot ${idx >= lives ? 'lost' : ''}`}
+              />
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setMuted((m) => !m)}
+            aria-pressed={muted}
+            aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+          >
+            {muted ? 'SFX Off' : 'SFX On'}
+          </button>
+        </div>
+      </header>
+
+      <main className="stage">
+        {status === 'idle' && (
+          <section className="overlay-card">
+            <h1 className="title">Chroma Reflex</h1>
+            <p className="subtitle">
+              Read the prompt and hit the <strong>MATCH</strong> or{' '}
+              <strong>COMPLEMENT</strong> swatch before the ring drains. Build
+              streaks up to <strong>5x</strong>.
+            </p>
+            <div className="summary-grid">
+              <div className="summary-tile">
+                <span className="stat-label">High Score</span>
+                <span className="stat-value">{stats.highScore.toLocaleString()}</span>
+              </div>
+              <div className="summary-tile">
+                <span className="stat-label">Best Streak</span>
+                <span className="stat-value">{stats.bestStreak}</span>
+              </div>
+            </div>
+            <button type="button" className="primary-btn" onClick={startGame}>
+              Start Game (Enter)
+            </button>
+          </section>
+        )}
+
+        {status === 'gameover' && (
+          <section className="overlay-card">
+            {isNewRecord && <span className="record-banner">New High Score</span>}
+            <h1 className="title">Run Complete</h1>
+            <div className="summary-grid">
+              <div className="summary-tile">
+                <span className="stat-label">Final Score</span>
+                <span className="stat-value">{score.toLocaleString()}</span>
+              </div>
+              <div className="summary-tile">
+                <span className="stat-label">Run Streak</span>
+                <span className="stat-value">{runBestStreak}</span>
+              </div>
+              <div className="summary-tile">
+                <span className="stat-label">All-Time Best</span>
+                <span className="stat-value">{stats.highScore.toLocaleString()}</span>
+              </div>
+              <div className="summary-tile">
+                <span className="stat-label">Best Streak</span>
+                <span className="stat-value">{stats.bestStreak}</span>
+              </div>
+            </div>
+            <button type="button" className="primary-btn" onClick={startGame}>
+              Play Again (Enter)
+            </button>
+          </section>
+        )}
+
+        {status === 'playing' && (
+          <>
+            <div className="prompt-wrap">
+              <div
+                key={`${roundNumber}-${round.mode}`}
+                className={`prompt-badge ${
+                  round.mode === 'MATCH' ? 'match' : 'complement'
+                }`}
+              >
+                {round.mode}
+              </div>
+              <p className="prompt-hint">
+                {round.mode === 'MATCH'
+                  ? 'Pick the exact same color'
+                  : 'Pick the opposite color on the wheel (180°)'}
+              </p>
+            </div>
+
+            <div className="orb-container" aria-live="polite">
+              <svg
+                className="countdown-svg"
+                viewBox="0 0 180 180"
+                aria-hidden="true"
+              >
+                <circle className="ring-track" cx="90" cy="90" r={ringRadius} />
+                <circle
+                  className="ring-progress"
+                  cx="90"
+                  cy="90"
+                  r={ringRadius}
+                  stroke={ringColor}
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={ringOffset}
+                />
+              </svg>
+
+              <div
+                className="target-orb"
+                role="img"
+                aria-label={`Target color, hue ${round.target.h} degrees`}
+                style={{
+                  backgroundColor: hslToCss(round.target),
+                  boxShadow: `0 0 38px ${hslToGlow(round.target, 0.55)}, inset 0 -10px 20px rgba(0, 0, 0, 0.28)`,
+                }}
+              />
+
+              {feedback && (
+                <div
+                  key={`${roundNumber}-${feedback.type}`}
+                  className={`float-feedback ${
+                    feedback.type === 'hit' ? 'hit' : 'miss'
+                  }`}
+                >
+                  {feedback.type === 'hit'
+                    ? `+${feedback.points}`
+                    : feedback.type === 'timeout'
+                      ? 'TIME UP'
+                      : 'MISS'}
+                </div>
+              )}
+            </div>
+
+            <div className="pads-grid" role="group" aria-label="Color choices">
+              {round.options.map((color, idx) => {
+                let stateClass = '';
+                if (feedback) {
+                  if (idx === feedback.correctIndex) {
+                    stateClass = 'reveal-correct';
+                  } else if (idx === feedback.selectedIndex) {
+                    stateClass = 'reveal-wrong';
+                  } else {
+                    stateClass = 'dimmed';
+                  }
+                }
+
+                return (
+                  <button
+                    key={`${roundNumber}-${idx}`}
+                    type="button"
+                    className={`color-pad ${stateClass} ${
+                      pressedPad === idx ? 'is-pressed' : ''
+                    }`}
+                    style={{
+                      backgroundColor: hslToCss(color),
+                      boxShadow: `0 8px 24px ${hslToGlow(color, 0.28)}`,
+                    }}
+                    onClick={() => handleSelectPad(idx)}
+                    disabled={feedback !== null}
+                    aria-label={`Option ${idx + 1}, hue ${color.h} degrees`}
+                  >
+                    <span className="keycap" aria-hidden="true">
+                      {idx + 1}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </main>
+
+      <footer className="footer-hint">
+        Keys <strong>1–4</strong> to pick · <strong>M</strong> to toggle sound ·{' '}
+        <strong>Enter</strong> to restart
+      </footer>
+    </div>
+  );
+}
